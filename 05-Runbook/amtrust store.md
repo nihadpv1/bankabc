@@ -343,3 +343,127 @@ RUN if [ -f /home/forgerock/openam/pingsms.txt ]; then \
 * **File Placement:** Ensure `pingsms.txt` is placed inside `config-profiles/<profile-name>/` (e.g., `config-profiles/uat-profile/pingsms.txt`) before executing the build.
 * **Safe Clean-up:** The command automatically deletes `/home/forgerock/openam/pingsms.txt` after a successful import, preventing unnecessary flat cert files from persisting in the container filesystem.
 * **Build Non-blocking:** If `pingsms.txt` is deleted or omitted later, the `else` branch executes cleanly without throwing an exit code error.
+
+
+
+### 1. Diagnosis of the Current Failure
+
+Based on your terminal screenshot and image registry output:
+
+#### Issue A: Build Context Directory Error
+
+You ran:
+
+```bash
+oc start-build am-binary-build --from-dir=./uat-profile --follow
+
+```
+
+* **Why it failed:** You are inside `/home/pnguser/pnguat/pnguat/docker/am/`. The directory `uat-profile` is located at `./config-profiles/uat-profile/`, not `./uat-profile`.
+* **The Architecture Trap:** In OpenShift binary builds (`--from-dir`), the directory you upload **must be the root build context containing the `Dockerfile` and all referenced scripts/folders** (`docker/am/`). If you only upload the subfolder, the OpenShift build pod cannot find `Dockerfile`, `export.sh`, or `import-pem-certs.sh`.
+
+---
+
+#### Issue B: `oc set env` vs. Dockerfile `ARG`
+
+You executed:
+
+```bash
+oc set env bc/am-binary-build CONFIG_PROFILE=uat-profile
+
+```
+
+* In your `Dockerfile`, `CONFIG_PROFILE` is defined as an **`ARG`**, not an `ENV`:
+```dockerfile
+ARG CONFIG_PROFILE=default
+
+```
+
+
+* `oc set env` sets runtime environment variables. To guarantee the OpenShift `dockerStrategy` passes the profile into the `ARG`, you should pass `--build-arg CONFIG_PROFILE=uat-profile` during `oc start-build`.
+
+---
+
+#### Issue C: Image Tag Naming Syntax
+
+You mentioned wanting a tag like `uat-final 9.1` or `9.t`.
+
+* **Container Tag Rules:** Docker/OCI image tags **cannot contain spaces**.
+* **Existing Project Convention:** Looking at your `sudo docker images` output, your cluster follows the versioning pattern:
+`am-uat-final-v9`, `am-uat-final-v8`, etc.
+* Use a valid, compliant format such as:
+* `am-uat-final-v9.1`
+* `am-uat-final-v9.t`
+
+
+
+---
+
+### 2. Step-by-Step Resolution Plan
+
+#### Step 1: Point the BuildConfig Output to Your Target ImageStream Tag
+
+In OpenShift, the `BuildConfig` defines where the compiled image gets pushed inside the cluster's internal registry. Update the output target of `am-binary-build`:
+
+```bash
+# Set destination ImageStreamTag (e.g., am:am-uat-final-v9.1)
+oc patch bc/am-binary-build -n pnguat -p '{"spec":{"output":{"to":{"kind":"ImageStreamTag","name":"am:am-uat-final-v9.1"}}}}'
+
+```
+
+---
+
+#### Step 2: Execute the Binary Build from the Correct Directory
+
+Make sure your working directory is `/home/pnguser/pnguat/pnguat/docker/am/`, then run the binary build pointing to the current directory (`.`):
+
+```bash
+cd /home/pnguser/pnguat/pnguat/docker/am/
+
+oc start-build am-binary-build \
+  --from-dir=. \
+  --build-arg CONFIG_PROFILE=uat-profile \
+  --follow \
+  -n pnguat
+
+```
+
+**What happens during this execution:**
+
+1. OpenShift archives the entire `docker/am/` folder (including `Dockerfile` and `config-profiles/uat-profile/`).
+2. Streams the payload to the OpenShift build pod.
+3. Injects `uat-profile` into the `ARG CONFIG_PROFILE`.
+4. Executes your conditional `keytool` truststore import for `pingsms.txt`.
+5. Pushes the compiled image directly to `image-registry.openshift-image-registry.svc:5000/pnguat/am:am-uat-final-v9.1`.
+
+---
+
+### 3. Verification Checklist
+
+#### 1. Check ImageStream Tag Creation
+
+```bash
+oc get is am -n pnguat
+
+```
+
+*Verify `am-uat-final-v9.1` is listed with a valid SHA256 digest.*
+
+#### 2. Update Your Deployment / Kustomize Manifest
+
+Update your AM container image tag in your overlay (`kustomization.yaml` or deployment patch) to use the new tag:
+
+```yaml
+images:
+  - name: am
+    newName: image-registry.openshift-image-registry.svc:5000/pnguat/am
+    newTag: am-uat-final-v9.1
+
+```
+
+#### 3. Trigger Deployment Rollout
+
+```bash
+oc rollout restart deployment/am -n pnguat
+
+```
