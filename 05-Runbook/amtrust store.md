@@ -297,10 +297,6 @@ Once OpenShift pulls the updated image:
 ```bash
 oc exec -it <new-am-pod-name> -n pnguat -- keytool -list -keystore /home/forgerock/amtruststore -storepass changeit | grep egy-sms
 
-```
-
-
-```dockerfile
 ARG REPO=us-docker.pkg.dev/forgeops-public/images-base/am
 ARG TAG=latest
 
@@ -308,7 +304,7 @@ FROM ${REPO}:${TAG}
 
 ARG CONFIG_PROFILE=default
 RUN echo "\033[0;36m*** Building '${CONFIG_PROFILE}' profile ***\033[0m"
-COPY --chown=forgerock:root config-profiles/${CONFIG_PROFILE}/ /home/forgerock/openam/
+COPY  --chown=forgerock:root config-profiles/${CONFIG_PROFILE}/ /home/forgerock/openam/
 
 COPY --chown=forgerock:root *.sh /home/forgerock/
 
@@ -329,13 +325,16 @@ WORKDIR /home/forgerock
 # ------------------------------------------------------------------------
 RUN if [ -f /home/forgerock/openam/pingsms.txt ]; then \
       echo -e "\033[0;32m*** Custom certificate pingsms.txt found. Importing into truststore... ***\033[0m" && \
-      keytool -importcert -alias egy-sms -file /home/forgerock/openam/pingsms.txt -keystore /home/forgerock/amtruststore -storepass changeit -storetype JKS -noprompt && \
+      keytool -importcert -noprompt -trustcacerts \
+        -alias egy-sms \
+        -file /home/forgerock/openam/pingsms.txt \
+        -keystore /home/forgerock/amtruststore \
+        -storepass changeit \
+        -storetype JKS && \
       rm -f /home/forgerock/openam/pingsms.txt; \
     else \
       echo -e "\033[0;33m*** No custom pingsms.txt found. Skipping certificate import. ***\033[0m"; \
     fi
-
-```
 
 ---
 
