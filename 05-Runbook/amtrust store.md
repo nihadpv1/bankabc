@@ -1,0 +1,346 @@
+### 1. The Secret Method: Why Importing First Is Required
+
+**Yes, the certificate must be imported into the keystore binary before creating the Secret.**
+
+Java Virtual Machines (JVM) and ForgeRock AM cannot natively consume a raw text certificate file (`pingsms.txt`) directly as a Java truststore at runtime. A Java Truststore (`amtruststore`) is a compiled, password-protected binary database (JKS or PKCS12 format).
+
+Therefore, if using the **Secret method**:
+
+1. You run `keytool -importcert` on the jump host to compile `pingsms.txt` into the binary `amtruststore` file.
+2. You create the OpenShift Secret containing that binary file (`oc create secret generic am-custom-truststore --from-file=amtruststore=./amtruststore`).
+3. OpenShift mounts the pre-compiled binary keystore over `/home/forgerock/amtruststore` in the pod.
+
+---
+
+### 2. The Docker Build Method: File Placement
+
+**Yes, place `pingsms.txt` directly in the root of the configuration profile folder, NOT inside `config/` or `services/`.**
+
+#### Why Subfolders Like `services/` Must Be Avoided:
+
+* **Pollution of Amster/AM Directory Profiles:** ForgeRock configuration profiles use `config/services/` and `config/realms/` strictly for Amster JSON/XML configuration artifacts (such as OAuth clients, authentication trees, and server properties). Placing raw certificate text files inside `services/` will cause Amster or configuration loaders to throw parsing syntax errors during pod initialization.
+* **Path Alignment with Dockerfile:** The default `Dockerfile` copies the entire profile directory directly to `/home/forgerock/openam/`:
+```dockerfile
+COPY --chown=forgerock:root config-profiles/${CONFIG_PROFILE}/ /home/forgerock/openam/
+
+```
+
+
+Placing `pingsms.txt` at `config-profiles/uat-profile/pingsms.txt` ensures it lands at `/home/forgerock/openam/pingsms.txt`, matching the conditional `RUN if [ -f /home/forgerock/openam/pingsms.txt ]` instruction.
+
+---
+
+### Exact Directory Layout on Jump Server
+
+Your directory structure under `pnguat/pnguat/docker/am/` should look like this:
+
+```text
+pnguat/docker/am/
+├── Dockerfile                  # Modified with the conditional RUN block
+└── config-profiles/
+    └── uat-profile/
+        ├── pingsms.txt         <-- Placed directly here (at profile root)
+        └── config/
+            ├── services/       <-- DO NOT touch or put certificates here
+            └── ...
+
+```
+
+---
+
+### Execution Steps to Build and Push
+
+#### Step 1: Copy the Certificate to the Profile Root
+
+From your terminal on the jump server:
+
+```bash
+cp /root/smscerts/pingsms.txt /home/pnquser/pnguat/pnguat/docker/am/config-profiles/uat-profile/pingsms.txt
+
+```
+
+#### Step 2: Build the Container Image
+
+From the ForgeOps root directory:
+
+```bash
+cd /home/pnquser/pnguat/pnguat/
+./bin/forgeops build am --profile uat-profile
+
+```
+
+#### Step 3: Tag and Push to the OpenShift Registry
+
+```bash
+podman tag am:uat-profile image-registry.openshift-image-registry.svc:5000/pnguat/am:latest-custom
+podman push image-registry.openshift-image-registry.svc:5000/pnguat/am:latest-custom
+
+```
+
+#### Step 4: Verify Inside the Running Pod
+
+Once OpenShift pulls the updated image:
+
+```bash
+oc exec -it $(oc get pod -n pnguat -l app.kubernetes.io/name=am -o jsonpath='{.items[0].metadata.name}') -n pnguat -- keytool -list -keystore /home/forgerock/amtruststore -storepass changeit | grep egy-sms
+
+```
+
+
+### The OpenShift Secret Pattern for AM Truststore
+
+Managing the truststore via an **OpenShift Secret** completely decouples certificate management from container image builds. When a third-party certificate (like SMS gateways or external LDAP) expires or rotates, you only update the Secret and trigger a rolling restart—no Docker/Podman image rebuilds required.
+
+---
+
+### Step 1: Import the Certificate into a Keystore on Jump Server
+
+On your jump host, create/update the `amtruststore` binary file using `pingsms.txt`:
+
+```bash
+# If extracting from a running AM pod first:
+oc cp -n pnguat <am-pod-name>:/home/forgerock/amtruststore ./amtruststore
+
+# Import the certificate into the keystore:
+keytool -importcert \
+  -alias egy-sms \
+  -file /root/smscerts/pingsms.txt \
+  -keystore ./amtruststore \
+  -storepass changeit \
+  -storetype JKS \
+  -noprompt
+
+# Verify the alias is present:
+keytool -list -keystore ./amtruststore -storepass changeit | grep egy-sms
+
+```
+
+---
+
+### Step 2: Create the Kubernetes/OpenShift Secret
+
+Create the Secret directly in your target namespace (`pnguat`):
+
+```bash
+oc create secret generic am-custom-truststore \
+  --from-file=amtruststore=./amtruststore \
+  -n pnguat \
+  --dry-run=client -o yaml | oc apply -f -
+
+```
+
+---
+
+### Step 3: Mount the Secret into the AM Deployment / StatefulSet
+
+In your Kustomize overlay (e.g., `kustomize/overlay/pnguat/am.yaml` or Deployment patch):
+
+1. Define a `volume` pointing to `am-custom-truststore`.
+
+
+2. Add a `volumeMount` with `subPath` to overlay `/home/forgerock/amtruststore` cleanly without wiping surrounding directory contents.
+
+
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: am
+  namespace: pnguat
+spec:
+  template:
+    spec:
+      containers:
+        - name: am
+          volumeMounts:
+            - name: am-truststore-volume
+              mountPath: /home/forgerock/amtruststore
+              subPath: amtruststore
+              readOnly: true
+      volumes:
+        - name: am-truststore-volume
+          secret:
+            secretName: am-custom-truststore
+
+```
+
+---
+
+### Step 4: Apply and Restart
+
+Apply your updated overlay and trigger a rolling restart:
+
+```bash
+oc apply -k kustomize/overlay/pnguat/
+oc rollout restart deployment/am -n pnguat
+
+```
+
+---
+
+### Step 5: Verification
+
+Verify the newly spun-up AM pod loads the certificate directly from the Secret volume mount:
+
+```bash
+oc exec -it $(oc get pod -n pnguat -l app.kubernetes.io/name=am -o jsonpath='{.items[0].metadata.name}') -n pnguat -- keytool -list -keystore /home/forgerock/amtruststore -storepass changeit | grep egy-sms
+
+```
+
+
+
+
+
+### Architectural Verdict
+
+**Do not create a separate custom folder mapped outside the profile, and avoid a standard ConfigMap for binary keystores.**
+
+For your handover, the cleanest and most resilient strategy is:
+
+* **Current Best Choice for Handover:** Keep `pingsms.txt` inside the configuration profile folder (`docker/am/config-profiles/uat-profile/`) and let the conditional `RUN if [ -f ... ]` block bake it into the image during `forgeops build`.
+
+
+* **Long-Term Production Choice:** Use an **OpenShift Secret** (not a ConfigMap) mounted dynamically if you want certificate rotations decoupled from container rebuilds.
+
+
+
+---
+
+### Why Creating an Arbitrary Folder Outside the Profile is an Anti-Pattern
+
+If you create a separate folder (e.g., `docker/am/custom-certs/pingsms.txt`) and modify the build instructions to map it:
+
+1. **Breaks the Standard ForgeOps Pattern:** ForgeOps tooling is purpose-built to package the profile directory (`config-profiles/<profile-name>/`) as the single source of truth for runtime configurations. Creating auxiliary sidecar folders confuses other engineers who expect everything under the profile.
+
+
+2. **Build Context Clutter:** Every custom directory mapped into the Docker build context adds manual overhead and requires maintenance across git branches (UAT vs. Prod vs. DR).
+
+
+3. **Redundant:** The Dockerfile *already* executes:
+```dockerfile
+COPY --chown=forgerock:root config-profiles/${CONFIG_PROFILE}/ /home/forgerock/openam/
+
+```
+
+
+Placing the cert inside the profile directory leverages existing automation with zero extra paths or custom copy commands needed.
+
+---
+
+### Docker Build vs. ConfigMap vs. Secret
+
+| Strategy | Permanence on Pod Restart | Handover Complexity | Certification Rotation Workflow | Fit for this Scenario |
+| --- | --- | --- | --- | --- |
+| **Bake via Profile in Docker Build** | **100% Persistent**<br> | **Lowest.** Colleague only runs `./bin/forgeops build am --profile uat-profile`.
+
+ | Requires an image rebuild and rolling update when cert expires.
+
+ | **Best for immediate handover** |
+| **Mount via OpenShift Secret** | **100% Persistent**<br> | **Moderate.** Requires managing a Secret object, volume mount, and `-Djavax.net.ssl.trustStore` in `JAVA_OPTS`.
+
+ | Cert rotation happens dynamically at runtime via Secret updates without touching images.
+
+ | **Best for enterprise production lifecycle** |
+| **ConfigMap Mount** | **100% Persistent** | **High & Fragile.** | `amtruststore` is a compiled Java binary keystore (`JKS`), not plain text. ConfigMaps do not handle binary keystores natively as cleanly as Secrets. | **Not Recommended** |
+
+---
+
+### Final Handover Runbook for Your Colleague
+
+Provide these exact steps to your colleague so they can complete the deployment smoothly:
+
+#### 1. Place the Certificate
+
+Move the certificate into the target profile directory:
+
+```bash
+cp /root/smscerts/pingsms.txt /home/pnquser/pnguat/pnguat/docker/am/config-profiles/uat-profile/pingsms.txt
+
+```
+
+#### 2. Confirm the Dockerfile Logic
+
+Ensure the bottom of `pnguat/pnguat/docker/am/Dockerfile` contains the conditional check:
+
+```dockerfile
+RUN if [ -f /home/forgerock/openam/pingsms.txt ]; then \
+      echo -e "\033[0;32m*** Custom certificate pingsms.txt found. Importing into truststore... ***\033[0m" && \
+      keytool -importcert -alias egy-sms -file /home/forgerock/openam/pingsms.txt -keystore /home/forgerock/amtruststore -storepass changeit -storetype JKS -noprompt && \
+      rm -f /home/forgerock/openam/pingsms.txt; \
+    else \
+      echo -e "\033[0;33m*** No custom pingsms.txt found. Skipping certificate import. ***\033[0m"; \
+    fi
+
+```
+
+#### 3. Build the Image
+
+```bash
+cd /home/pnquser/pnguat/pnguat/
+./bin/forgeops build am --profile uat-profile
+
+```
+
+#### 4. Tag and Push to OpenShift
+
+```bash
+podman tag am:uat-profile image-registry.openshift-image-registry.svc:5000/pnguat/am:latest-custom
+podman push image-registry.openshift-image-registry.svc:5000/pnguat/am:latest-custom
+
+```
+
+#### 5. Verify the Running Pod
+
+Once OpenShift pulls the updated image:
+
+```bash
+oc exec -it <new-am-pod-name> -n pnguat -- keytool -list -keystore /home/forgerock/amtruststore -storepass changeit | grep egy-sms
+
+```
+
+
+```dockerfile
+ARG REPO=us-docker.pkg.dev/forgeops-public/images-base/am
+ARG TAG=latest
+
+FROM ${REPO}:${TAG}
+
+ARG CONFIG_PROFILE=default
+RUN echo "\033[0;36m*** Building '${CONFIG_PROFILE}' profile ***\033[0m"
+COPY --chown=forgerock:root config-profiles/${CONFIG_PROFILE}/ /home/forgerock/openam/
+
+COPY --chown=forgerock:root *.sh /home/forgerock/
+
+RUN mkdir -p /home/forgerock/logging
+
+ENV CATALINA_OPTS="${CATALINA_OPTS} -Dlogback.configurationFile=/home/forgerock/logging/logback.xml"
+
+WORKDIR /home/forgerock
+
+# If you want to debug PingAM uncomment these lines:
+#ENV JPDA_TRANSPORT=dt_socket
+#ENV JPDA_ADDRESS *:9009
+
+# ------------------------------------------------------------------------
+# Conditional Certificate Import
+# Imports pingsms.txt only if present in the configuration profile.
+# Prevents pipeline failures if the file is absent in future builds.
+# ------------------------------------------------------------------------
+RUN if [ -f /home/forgerock/openam/pingsms.txt ]; then \
+      echo -e "\033[0;32m*** Custom certificate pingsms.txt found. Importing into truststore... ***\033[0m" && \
+      keytool -importcert -alias egy-sms -file /home/forgerock/openam/pingsms.txt -keystore /home/forgerock/amtruststore -storepass changeit -storetype JKS -noprompt && \
+      rm -f /home/forgerock/openam/pingsms.txt; \
+    else \
+      echo -e "\033[0;33m*** No custom pingsms.txt found. Skipping certificate import. ***\033[0m"; \
+    fi
+
+```
+
+---
+
+### Key Operational Rules
+
+* **File Placement:** Ensure `pingsms.txt` is placed inside `config-profiles/<profile-name>/` (e.g., `config-profiles/uat-profile/pingsms.txt`) before executing the build.
+* **Safe Clean-up:** The command automatically deletes `/home/forgerock/openam/pingsms.txt` after a successful import, preventing unnecessary flat cert files from persisting in the container filesystem.
+* **Build Non-blocking:** If `pingsms.txt` is deleted or omitted later, the `else` branch executes cleanly without throwing an exit code error.
