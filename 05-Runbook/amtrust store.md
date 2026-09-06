@@ -467,3 +467,239 @@ images:
 oc rollout restart deployment/am -n pnguat
 
 ```
+
+
+
+
+To copy `pingsms.txt` directly from your current jump server directory (`/root/test/smscerts/`) into the active AM pod, run the `oc cp` command:
+
+```bash
+# 1. Get the exact running AM pod name
+AM_POD=$(oc get pod -n pnguat -l app=am -o jsonpath='{.items[0].metadata.name}')
+
+# 2. Copy the file into the pod's /tmp directory
+oc cp pingsms.txt ${AM_POD}:/tmp/pingsms.txt -n pnguat -c openam
+
+```
+
+---
+
+### Step-by-Step Execution & Import
+
+#### 1. Verify the File Landed in the Pod
+
+Confirm that the certificate file is accessible inside the container:
+
+```bash
+oc exec -it ${AM_POD} -c openam -n pnguat -- ls -la /tmp/pingsms.txt
+
+```
+
+#### 2. Execute the Keytool Import Command
+
+Run the import command inside the pod using `oc exec`:
+
+```bash
+oc exec -it ${AM_POD} -c openam -n pnguat -- keytool -importcert -noprompt -trustcacerts \
+  -alias egy-sms \
+  -file /tmp/pingsms.txt \
+  -keystore /home/forgerock/amtruststore \
+  -storepass changeit \
+  -storetype JKS
+
+```
+
+#### 3. Verify the Certificate Entry
+
+Verify that the `egy-sms` alias is present in the active truststore:
+
+```bash
+oc exec -it ${AM_POD} -c openam -n pnguat -- keytool -list \
+  -keystore /home/forgerock/amtruststore \
+  -storepass changeit | grep egy-sms
+
+```
+
+#### 4. Clean Up Temporary File
+
+Remove the plaintext certificate file from `/tmp`:
+
+```bash
+oc exec -it ${AM_POD} -c openam -n pnguat -- rm -f /tmp/pingsms.txt
+
+```
+
+---
+
+> **Operational Warning:** Copying directly via `oc cp` modifies only the pod's ephemeral layer. If this pod crashes, restarts, or is rescheduled by OpenShift, the newly imported certificate will be lost. To make it persistent without rebuilding the image, use the updated keystore to create an OpenShift Secret (`oc create secret generic am-custom-truststore --from-file=amtruststore=./amtruststore -n pnguat`) and mount it to `/home/forgerock/amtruststore` via `subPath`.
+
+
+
+
+
+The **Secrets method** decouples certificate management from container image lifecycles. When certificates expire or rotate in the future, your team simply updates the OpenShift Secret and rolls out the deployment—no image builds required.
+
+Your deployment manifest reveals an important architectural detail: you have a **`truststore-init`** init container alongside the main **`openam`** container. To avoid conflicts with startup scripts, the safest implementation mounts the updated keystore binary directly into the `openam` container.
+
+---
+
+### Step 1: Prepare the Keystore on Jump Server
+
+Because `keytool` requires an existing binary keystore to import into, pull the current `amtruststore` out of the running AM pod, import `pingsms.txt`, and verify it.
+
+Run these commands on your jump server:
+
+```bash
+# 1. Capture the running pod name
+POD_NAME=$(oc get pod -n pnguat -l app=am -o jsonpath='{.items[0].metadata.name}')
+
+# 2. Copy the active truststore from the pod to your current directory
+oc cp pnguat/${POD_NAME}:/home/forgerock/amtruststore ./amtruststore
+
+# 3. Import pingsms.txt into the truststore
+keytool -importcert \
+  -alias egy-sms \
+  -file /root/smscerts/pingsms.txt \
+  -keystore ./amtruststore \
+  -storepass changeit \
+  -storetype JKS \
+  -noprompt
+
+# 4. Verify that the alias is present in the keystore binary
+keytool -list -keystore ./amtruststore -storepass changeit | grep egy-sms
+
+```
+
+---
+
+### Step 2: Create the OpenShift Secret
+
+Create the Secret containing the updated binary keystore in the `pnguat` namespace:
+
+```bash
+oc create secret generic am-custom-truststore \
+  --from-file=amtruststore=./amtruststore \
+  -n pnguat \
+  --dry-run=client -o yaml | oc apply -f -
+
+```
+
+---
+
+### Step 3: Update the AM Deployment Manifest
+
+In your deployment overlay, wire the Secret into the `openam` container using `volumeMounts` with a `subPath`.
+
+> **Why `subPath` is mandatory:** Mounting a secret directly to `/home/forgerock/` without `subPath` would hide all the scripts, configurations, and binaries in `/home/forgerock/`. Using `subPath: amtruststore` mounts **only** that specific file over `/home/forgerock/amtruststore`.
+
+Here is the updated manifest with the additions marked:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: am
+  namespace: pnguat
+spec:
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      app: am
+  template:
+    metadata:
+      labels:
+        app: am
+    spec:
+      serviceAccountName: pnguat-sa
+      terminationGracePeriodSeconds: 120
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: node-role.kubernetes.io/forgerock
+                    operator: Exists
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchExpressions:
+                  - key: app
+                    operator: In
+                    values:
+                      - am
+              topologyKey: kubernetes.io/hostname
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: am
+      containers:
+        - name: openam
+          resources:
+            requests:
+              cpu: "1"
+              memory: 2Gi
+            limits:
+              cpu: "2"
+              memory: 4Gi
+          # --- ADDED: Mount the custom keystore file ---
+          volumeMounts:
+            - name: am-truststore-mount
+              mountPath: /home/forgerock/amtruststore
+              subPath: amtruststore
+              readOnly: true
+      initContainers:
+        - name: custom-vol-init
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+        - name: filesystem-init
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+        - name: truststore-init
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+      # --- ADDED: Declare the Secret volume ---
+      volumes:
+        - name: am-truststore-mount
+          secret:
+            secretName: am-custom-truststore
+
+```
+
+---
+
+### Step 4: Apply and Verify
+
+```bash
+# 1. Apply the updated overlay via Kustomize (or oc apply -f)
+oc apply -f <your-updated-deployment-file>.yaml -n pnguat
+
+# 2. Wait for the new pod to reach 1/1 Running
+oc rollout status deployment/am -n pnguat
+
+# 3. Verify the certificate persists inside the newly booted pod
+NEW_POD=$(oc get pod -n pnguat -l app=am -o jsonpath='{.items[0].metadata.name}')
+oc exec -it ${NEW_POD} -c openam -n pnguat -- keytool -list -keystore /home/forgerock/amtruststore -storepass changeit | grep egy-sms
+
+```
+
+Once the command outputs `egy-sms, ... trustedCertEntry`, the certificate is mounted directly from OpenShift's etcd and will persist through any future pod restarts, crashes, or node migrations.
