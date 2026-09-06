@@ -843,3 +843,146 @@ oc exec -it ${NEW_POD} -c openam -n pnguat -- keytool -list -keystore /home/forg
 ```
 
 This makes the certificate fully persistent, completely survives any pod crashes or cluster restarts, and requires zero Docker image builds.
+
+
+
+### 1. Diagnosis: What Went Wrong
+
+1. **`keytool: command not found` on the Jump Server:**
+Your jump server does not have a Java Development Kit (JDK) installed, or Java is not in your `$PATH`. `keytool` is a utility packaged with Java/JDK, not a standard Linux OS binary.
+2. **Why You Cannot Run it Directly in the AM Pod:**
+As you saw in your previous step, the running AM pod has `/home/forgerock/amtruststore` mounted on a **Read-only file system** (managed by ForgeOps init-containers and OpenShift volume projections). Attempting to run `keytool` directly inside the pod will always fail with `java.io.FileNotFoundException: ... (Read-only file system)`.
+
+---
+
+### 2. The Solution: Use the Pod's Java Runtime via a Temporary Writable Sandbox
+
+The AM container **has Java and `keytool**`, while your jump server has a **writable disk**.
+
+Instead of installing Java on your jump server or breaking your deployment mounts, you can execute `keytool` inside a writable scratch directory (`/tmp`) in the pod, copy the modified file back out to your jump host, and convert it into the permanent OpenShift Secret.
+
+---
+
+### Step-by-Step Execution Playbook
+
+#### Step 1: Copy Both Files into the Pod's Writable `/tmp` Directory
+
+Run these on your jump server:
+
+```bash
+AM_POD=$(oc get pod -n pnguat -l app=am -o jsonpath='{.items[0].metadata.name}')
+
+# 1. Copy the certificate file
+oc cp /root/test/smscerts/pingsms.txt pnguat/${AM_POD}:/tmp/pingsms.txt -c openam
+
+# 2. Copy the truststore binary into /tmp (which is fully writable)
+oc cp ./amtruststore pnguat/${AM_POD}:/tmp/amtruststore -c openam
+
+```
+
+> **Verify:**
+> ```bash
+> oc exec -it ${AM_POD} -c openam -n pnguat -- ls -la /tmp/amtruststore /tmp/pingsms.txt
+> 
+> ```
+> 
+> 
+> *Both files must appear in `/tmp` with sizes greater than 0.*
+
+---
+
+#### Step 2: Run `keytool` Inside the Pod (Targeting `/tmp`)
+
+Because `/tmp` is completely writable, `keytool` will succeed without throwing the read-only filesystem error:
+
+```bash
+oc exec -it ${AM_POD} -c openam -n pnguat -- keytool -importcert -noprompt -trustcacerts \
+  -alias egy-sms \
+  -file /tmp/pingsms.txt \
+  -keystore /tmp/amtruststore \
+  -storepass changeit \
+  -storetype JKS
+
+```
+
+> **Verify:**
+> ```bash
+> oc exec -it ${AM_POD} -c openam -n pnguat -- keytool -list -keystore /tmp/amtruststore -storepass changeit | grep egy-sms
+> 
+> ```
+> 
+> 
+> *Expected output: `egy-sms, ..., trustedCertEntry*`
+
+---
+
+#### Step 3: Copy the Updated Keystore Back to the Jump Server & Clean Up
+
+Pull the updated keystore back to your jump host and clean up the temporary files in the pod:
+
+```bash
+# Pull the updated keystore
+oc cp pnguat/${AM_POD}:/tmp/amtruststore ./amtruststore-updated -c openam
+
+# Clean up /tmp inside the pod
+oc exec -it ${AM_POD} -c openam -n pnguat -- rm -f /tmp/pingsms.txt /tmp/amtruststore
+
+```
+
+> **Verify:** Run `ls -lh ./amtruststore-updated` on your jump server to confirm the file exists and is intact.
+
+---
+
+#### Step 4: Create the OpenShift Secret
+
+Now that you have the updated binary keystore on your jump server, create the permanent Secret in `pnguat`:
+
+```bash
+oc create secret generic am-custom-truststore \
+  --from-file=amtruststore=./amtruststore-updated \
+  -n pnguat \
+  --dry-run=client -o yaml | oc apply -f -
+
+```
+
+> **Verify:**
+> ```bash
+> oc get secret am-custom-truststore -n pnguat
+> 
+> ```
+> 
+> 
+
+---
+
+#### Step 5: Mount the Secret in Your AM Deployment Manifest
+
+Add the `volumeMounts` under the `openam` container and declare the `volumes` under the pod spec template so OpenShift mounts this file permanently over the default path:
+
+```yaml
+spec:
+  template:
+    spec:
+      containers:
+        - name: openam
+          volumeMounts:
+            - name: custom-truststore-vol
+              mountPath: /home/forgerock/amtruststore
+              subPath: amtruststore
+              readOnly: true
+      volumes:
+        - name: custom-truststore-vol
+          secret:
+            secretName: am-custom-truststore
+
+```
+
+Apply your deployment update and trigger the rollout:
+
+```bash
+oc apply -f <your-am-deployment-overlay>.yaml -n pnguat
+oc rollout restart deployment/am -n pnguat
+
+```
+
+Once the pod restarts, it will read the truststore with the `egy-sms` alias directly from the Secret volume mount, permanently surviving any future pod restarts or node migrations.
