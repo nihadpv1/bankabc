@@ -1090,3 +1090,129 @@ You will need the **PFX export password** from the client to read `ABCEGSMSGW.pf
     ```
     
     - **Verification:** `oc get secret` must show `am-custom-truststore` with `TYPE: Opaque` and `DATA: 1`, ready to be mounted onto `deployment/am` via `subPath: amtruststore`.
+      
+      
+      
+      **Yes, that is completely right.** The extracted `ABCEGSMSGW.pfx` (`6.9K`, reported as `data` by `file`) is the actual binary PKCS#12 archive unpacked from the outer ZIP wrapper.
+
+  
+
+Run the remaining steps from your Production jump server (`prbhvspngprb`) to export the public X.509 certificate(s), compile them into your Production truststore, and create the OpenShift Secret.
+
+### Remaining Steps to Finish Production (`pngprd`)
+
+1. **Extract the Public X.509 Certificate(s) from the Real `.pfx`** Run `openssl pkcs12` against `/home/pnguserapp/sms-cert-extracted/ABCEGSMSGW.pfx` (enter the client's PFX password when prompted) to extract only the public certificates (`-nokeys`):
+    
+    Bash
+    
+    ```
+    cd /home/pnguserapp/sms-cert-extracted
+    
+    # 1. Extract the server/leaf public certificate
+    openssl pkcs12 -in ABCEGSMSGW.pfx -clcerts -nokeys -out abcegsmsgw-leaf.crt
+    
+    # 2. Extract any bundled intermediate/root CA certificate(s)
+    openssl pkcs12 -in ABCEGSMSGW.pfx -cacerts -nokeys -out abcegsmsgw-ca.crt
+    
+    # 3. Verify the extracted leaf certificate
+    openssl x509 -in abcegsmsgw-leaf.crt -noout -subject -issuer -dates
+    ls -lh abcegsmsgw-*.crt
+    ```
+    
+    _(Note: If OpenSSL 3.x throws an `unsupported` algorithm error because the PFX was exported from an older Windows Server using legacy encryption, add `-legacy` right after `openssl pkcs12`.)_
+    
+    - **Verification:** `openssl x509` must print `subject=`, `issuer=`, `notBefore=`, and `notAfter=` without errors, and `abcegsmsgw-leaf.crt` must be non-empty (1–3 KB).
+        
+2. **Import the Extracted Certificate(s) into `/tmp/amtruststore` Inside the Prod AM Pod** Re-stage a fresh copy of `/home/pnguserapp/amtruststore` into `/tmp` inside `${AM_POD}`, import the extracted `.crt` file(s), and verify the alias(es):
+    
+    Bash
+    
+    ```
+    AM_POD=$(oc get pod -n pngprd -l app=am -o jsonpath='{.items[0].metadata.name}')
+    
+    # 1. Stage clean Prod base truststore and extracted PEM cert(s) in /tmp
+    oc cp /home/pnguserapp/amtruststore pngprd/${AM_POD}:/tmp/amtruststore -c openam
+    oc cp /home/pnguserapp/sms-cert-extracted/abcegsmsgw-leaf.crt pngprd/${AM_POD}:/tmp/abcegsmsgw-leaf.crt -c openam
+    [ -s /home/pnguserapp/sms-cert-extracted/abcegsmsgw-ca.crt ] && \
+      oc cp /home/pnguserapp/sms-cert-extracted/abcegsmsgw-ca.crt pngprd/${AM_POD}:/tmp/abcegsmsgw-ca.crt -c openam
+    
+    # 2. Import the leaf certificate
+    oc exec -it ${AM_POD} -c openam -n pngprd -- keytool -importcert -noprompt -trustcacerts \
+      -alias egy-sms \
+      -file /tmp/abcegsmsgw-leaf.crt \
+      -keystore /tmp/amtruststore \
+      -storepass changeit \
+      -storetype JKS
+    
+    # 3. Import the CA certificate if abcegsmsgw-ca.crt is non-empty
+    oc exec -it ${AM_POD} -c openam -n pngprd -- sh -c '
+      if [ -s /tmp/abcegsmsgw-ca.crt ]; then
+        keytool -importcert -noprompt -trustcacerts \
+          -alias egy-sms-ca \
+          -file /tmp/abcegsmsgw-ca.crt \
+          -keystore /tmp/amtruststore \
+          -storepass changeit \
+          -storetype JKS
+      fi
+    '
+    
+    # 4. Verify the imported certificate(s) inside /tmp/amtruststore
+    oc exec -it ${AM_POD} -c openam -n pngprd -- keytool -list \
+      -keystore /tmp/amtruststore \
+      -storepass changeit | grep egy-sms
+    ```
+    
+    - **Verification:** `keytool -list` must output `egy-sms, <date>, trustedCertEntry` (plus `egy-sms-ca` if `abcegsmsgw-ca.crt` was non-empty).
+        
+3. **Pull the Updated Keystore Back, Clean Up `/tmp`, and Create the Secret** Copy the compiled keystore back to `/home/pnguserapp/`, delete temporary files from the pod, and create `am-custom-truststore` directly via `oc create secret` (without piping through `oc apply`, which fails above 256 KB):
+    
+    Bash
+    
+    ```
+    oc cp pngprd/${AM_POD}:/tmp/amtruststore /home/pnguserapp/amtruststore-prd-updated -c openam
+    oc exec -it ${AM_POD} -c openam -n pngprd -- rm -f /tmp/ABCEGSMSGW.pfx /tmp/abcegsmsgw-leaf.crt /tmp/abcegsmsgw-ca.crt /tmp/amtruststore
+    
+    oc create secret generic am-custom-truststore \
+      --from-file=amtruststore=/home/pnguserapp/amtruststore-prd-updated \
+      -n pngprd
+    
+    oc get secret am-custom-truststore -n pngprd
+    ```
+    
+    - **Verification:** `oc get secret` must show `am-custom-truststore` with `TYPE: Opaque` and `DATA: 1`.
+        
+4. **Mount the Secret in Prod AM Deployment and Verify Rollout** Add `volumeMounts` under `containers[name: openam]` and `volumes` under `spec.template.spec` in your `pngprd` AM Deployment manifest, then apply and restart:
+    
+    YAML
+    
+    ```
+    spec:
+      template:
+        spec:
+          containers:
+            - name: openam
+              volumeMounts:
+                - name: custom-truststore-vol
+                  mountPath: /home/forgerock/amtruststore
+                  subPath: amtruststore
+                  readOnly: true
+          volumes:
+            - name: custom-truststore-vol
+              secret:
+                secretName: am-custom-truststore
+    ```
+    
+    Bash
+    
+    ```
+    oc apply -f <your-prd-am-deployment>.yaml -n pngprd
+    oc rollout restart deployment/am -n pngprd
+    oc rollout status deployment/am -n pngprd
+    
+    for pod in $(oc get pods -n pngprd -l app=am -o jsonpath='{.items[*].metadata.name}'); do
+      echo "=== $pod ==="
+      oc exec "$pod" -c openam -n pngprd -- keytool -list -keystore /home/forgerock/amtruststore -storepass changeit | grep egy-sms
+    done
+    ```
+    
+    - **Verification:** Every Prod AM replica pod must reach `1/1 Running` and output `egy-sms, <date>, trustedCertEntry`.
