@@ -986,3 +986,107 @@ oc rollout restart deployment/am -n pnguat
 ```
 
 Once the pod restarts, it will read the truststore with the `egy-sms` alias directly from the Secret volume mount, permanently surviving any future pod restarts or node migrations.
+
+
+
+
+The import failed because the file format changed between UAT and Production, even though the `keytool` command stayed the same:
+
+  
+
+- **UAT (`pingsms.txt`):** The file was a plain-text **PEM / X.509 public certificate** (`-----BEGIN CERTIFICATE-----`), which is the exact format `keytool -importcert` expects.
+    
+- **Production (`ABCEGSMSGW.pfx`):** The client provided a **PKCS#12 (`.pfx`) binary archive**. A `.pfx` file is an encrypted container bundling a private key, a leaf certificate, and optionally intermediate/root CA certificates. Because `keytool -importcert` only accepts standalone X.509 certificates, passing a `.pfx` archive throws `java.lang.Exception: Input not an X.509 certificate`.
+    
+
+### Architectural Check Before Importing
+
+Before converting the file, confirm how ForgeRock AM communicates with `ABCEGSMSGW`:
+
+  
+
+- **Standard Outbound TLS (Server Trust Only):** Vendors frequently export an entire `.pfx` bundle when you only need their **public X.509 certificate** so AM trusts the HTTPS endpoint. In this case, extract **only the public certificates** (`-nokeys`) and import them into `amtruststore`—never store a third-party private key inside a Java truststore.
+    
+- **Mutual TLS (`mTLS` Client Authentication):** If the SMS gateway requires AM to authenticate itself using the **client certificate and private key** inside `ABCEGSMSGW.pfx`, importing into `amtruststore` alone is not enough—AM will also need the keypair loaded into an application keystore.
+    
+
+### Step-by-Step Fix: Extract X.509 Certificates & Import into `amtruststore`
+
+You will need the **PFX export password** from the client to read `ABCEGSMSGW.pfx`. Run these steps on your Production jump server (`prbhvspngprb`):
+
+1. **Inspect `ABCEGSMSGW.pfx` and Extract Public X.509 Certificates** Split the leaf certificate and any bundled CA certificates into separate `.crt` files (if both are combined into one file, `keytool -importcert` only reads the first certificate and ignores the rest):
+    
+    Bash
+    
+    ```
+    # 1. Inspect certificate subjects/issuers inside the PFX (enter PFX password when prompted)
+    openssl pkcs12 -info -in /home/pnguserapp/ABCEGSMSGW.pfx -nokeys
+    
+    # 2. Extract the leaf certificate (public cert only, no private key)
+    openssl pkcs12 -in /home/pnguserapp/ABCEGSMSGW.pfx -clcerts -nokeys -out /home/pnguserapp/abcegsmsgw-leaf.crt
+    
+    # 3. Extract any intermediate/root CA certificates (if present in the PFX)
+    openssl pkcs12 -in /home/pnguserapp/ABCEGSMSGW.pfx -cacerts -nokeys -out /home/pnguserapp/abcegsmsgw-ca.crt
+    
+    ls -lh /home/pnguserapp/abcegsmsgw-*.crt
+    ```
+    
+    - **Verification:** `ls -lh` must show `abcegsmsgw-leaf.crt` as non-empty (typically 1–3 KB) starting with `-----BEGIN CERTIFICATE-----`. Note whether `abcegsmsgw-ca.crt` is non-empty or `0` bytes.
+        
+2. **Copy the Extracted `.crt` File(s) into `/tmp` and Import into `/tmp/amtruststore`** Since `/tmp/amtruststore` is already staged inside `${AM_POD}` from your previous step, copy the extracted PEM file(s) in and run `keytool -importcert`:
+    
+    Bash
+    
+    ```
+    # 1. Copy the extracted leaf cert (and CA cert if non-empty) into /tmp
+    oc cp /home/pnguserapp/abcegsmsgw-leaf.crt pngprd/${AM_POD}:/tmp/abcegsmsgw-leaf.crt -c openam
+    [ -s /home/pnguserapp/abcegsmsgw-ca.crt ] && oc cp /home/pnguserapp/abcegsmsgw-ca.crt pngprd/${AM_POD}:/tmp/abcegsmsgw-ca.crt -c openam
+    
+    # 2. Import the leaf certificate into /tmp/amtruststore
+    oc exec -it ${AM_POD} -c openam -n pngprd -- keytool -importcert -noprompt -trustcacerts \
+      -alias egy-sms \
+      -file /tmp/abcegsmsgw-leaf.crt \
+      -keystore /tmp/amtruststore \
+      -storepass changeit \
+      -storetype JKS
+    
+    # 3. Import the CA certificate if abcegsmsgw-ca.crt was non-empty
+    oc exec -it ${AM_POD} -c openam -n pngprd -- sh -c '
+      if [ -s /tmp/abcegsmsgw-ca.crt ]; then
+        keytool -importcert -noprompt -trustcacerts \
+          -alias egy-sms-ca \
+          -file /tmp/abcegsmsgw-ca.crt \
+          -keystore /tmp/amtruststore \
+          -storepass changeit \
+          -storetype JKS
+      fi
+    '
+    
+    # 4. Verify the imported alias(es) inside /tmp/amtruststore
+    oc exec -it ${AM_POD} -c openam -n pngprd -- keytool -list \
+      -keystore /tmp/amtruststore \
+      -storepass changeit | grep egy-sms
+    ```
+    
+    - **Verification:** `keytool -list` must output `egy-sms, <date>, trustedCertEntry` (and `egy-sms-ca` if a CA certificate was bundled in the `.pfx`).
+        
+3. **Pull the Updated Truststore Back, Clean Up `/tmp`, and Create the Secret** Save the compiled binary back to your jump server, remove all temporary files from `${AM_POD}`, and create `am-custom-truststore` in `pngprd`:
+    
+    Bash
+    
+    ```
+    # 1. Copy updated truststore back to jump server
+    oc cp pngprd/${AM_POD}:/tmp/amtruststore ./amtruststore-prd-updated -c openam
+    
+    # 2. Clean up /tmp inside the running pod
+    oc exec -it ${AM_POD} -c openam -n pngprd -- rm -f /tmp/ABCEGSMSGW.pfx /tmp/abcegsmsgw-leaf.crt /tmp/abcegsmsgw-ca.crt /tmp/amtruststore
+    
+    # 3. Create the OpenShift Secret directly (no oc apply pipe)
+    oc create secret generic am-custom-truststore \
+      --from-file=amtruststore=./amtruststore-prd-updated \
+      -n pngprd
+    
+    oc get secret am-custom-truststore -n pngprd
+    ```
+    
+    - **Verification:** `oc get secret` must show `am-custom-truststore` with `TYPE: Opaque` and `DATA: 1`, ready to be mounted onto `deployment/am` via `subPath: amtruststore`.
