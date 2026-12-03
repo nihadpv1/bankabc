@@ -1290,3 +1290,190 @@ Run the remaining steps from your Production jump server (`prbhvspngprb`) to exp
     ```
     
     - **Verification:** `oc get secret` must show `am-custom-truststore` with `TYPE: Opaque` and `DATA: 1`, ready to mount into your Prod (and DR) AM Deployment via `subPath: amtruststore`.
+
+
+
+Starting fresh from `/home/pnguserapp/sms-cert-extractor/` on your DR jump server (`drlonvspngdrb`) is the right move. Cleaning out the earlier single-certificate files first guarantees that you build a fresh `amtruststore` from DR's active baseline and import **both** the server leaf certificate and its intermediate/root CA certificates from `abcegsmsgw-all.pem`.
+
+  
+
+### Complete End-to-End Walkthrough for DR (`pngdr`)
+
+#### 1. Clean Previous Leftovers & Split All Certificates from `abcegsmsgw-all.pem`
+
+Remove the old single-cert files and earlier `/home/pnguserapp/amtruststore` copy, then split the 7.3 KB `abcegsmsgw-all.pem` bundle into individual `.pem` files so `keytool` can import every certificate in the chain:
+
+  
+
+Bash
+
+```
+# 1. Remove old single-cert copies from home and extractor folder
+rm -f /home/pnguserapp/abcegsmsgw-leaf.crt /home/pnguserapp/amtruststore
+cd /home/pnguserapp/sms-cert-extractor
+rm -f abcegsmsgw-leaf.crt sms-cert-*.pem
+
+# 2. Split every certificate block in abcegsmsgw-all.pem into separate files
+awk '/BEGIN CERTIFICATE/,/END CERTIFICATE/{ if(/BEGIN CERTIFICATE/){a++}; out="sms-cert-"a".pem"; print >out }' abcegsmsgw-all.pem
+
+# 3. Inspect every extracted certificate (Subject, Issuer, and Expiry)
+for f in sms-cert-*.pem; do
+  echo "=== $f ==="
+  openssl x509 -in "$f" -noout -subject -issuer -dates
+done
+```
+
+- **Verification:** `ls -lh sms-cert-*.pem` lists `sms-cert-1.pem`, `sms-cert-2.pem`, etc. (typically 3–4 files), and `openssl x509` prints valid `subject=`, `issuer=`, and dates for each one without errors.
+    
+
+#### 2. Pull a Fresh Base Truststore from the DR AM Pod & Stage in `/tmp`
+
+Clean up any leftover files in `/tmp` inside the running DR AM pod, pull a fresh copy of `/home/forgerock/amtruststore` onto the jump server, and stage both the base truststore and all split `.pem` certificates inside `/tmp`:
+
+  
+
+Bash
+
+```
+AM_POD=$(oc get pod -n pngdr -l app=am -o jsonpath='{.items[0].metadata.name}')
+echo "DR AM Pod: ${AM_POD}"
+
+# 1. Clean any previous /tmp files inside the DR AM pod
+oc exec -it ${AM_POD} -c openam -n pngdr -- rm -f /tmp/amtruststore /tmp/abcegsmsgw-leaf.crt /tmp/sms-cert-*.pem
+
+# 2. Pull the untouched default truststore from the DR AM pod
+oc cp pngdr/${AM_POD}:/home/forgerock/amtruststore /home/pnguserapp/amtruststore-dr-base -c openam
+ls -lh /home/pnguserapp/amtruststore-dr-base
+
+# 3. Copy the clean base truststore and all split certificates into /tmp
+oc cp /home/pnguserapp/amtruststore-dr-base pngdr/${AM_POD}:/tmp/amtruststore -c openam
+for f in /home/pnguserapp/sms-cert-extractor/sms-cert-*.pem; do
+  oc cp "$f" pngdr/${AM_POD}:/tmp/$(basename "$f") -c openam
+done
+```
+
+- **Verification:** `ls -lh /home/pnguserapp/amtruststore-dr-base` shows a ~320+ KB file, and `oc exec -it ${AM_POD} -c openam -n pngdr -- ls -lh /tmp/sms-cert-*.pem /tmp/amtruststore` confirms all files are present in `/tmp`.
+    
+
+#### 3. Import All Certificates (Leaf + CAs) into `/tmp/amtruststore`
+
+Run `keytool -importcert` for each `sms-cert-*.pem` file inside `/tmp` using a unique alias (`egy-sms-cert-1`, `egy-sms-cert-2`, etc.):
+
+  
+
+Bash
+
+```
+for f in /home/pnguserapp/sms-cert-extractor/sms-cert-*.pem; do
+  BASE=$(basename "$f")
+  ALIAS="egy-${BASE%.pem}"
+  echo "Importing ${BASE} as ${ALIAS}..."
+  oc exec -it ${AM_POD} -c openam -n pngdr -- keytool -importcert -noprompt -trustcacerts \
+    -alias "${ALIAS}" \
+    -file /tmp/${BASE} \
+    -keystore /tmp/amtruststore \
+    -storepass changeit \
+    -storetype JKS || true
+done
+
+# Verify all imported aliases inside /tmp/amtruststore
+oc exec -it ${AM_POD} -c openam -n pngdr -- keytool -list \
+  -keystore /tmp/amtruststore \
+  -storepass changeit | grep egy-sms
+```
+
+_(Note: If the `.pfx` included a public Root CA that Java's default `cacerts` already trusts, `keytool` will print `Certificate already exists in keystore under alias <...>` for that root cert—that is expected and means it is already trusted.)_
+
+  
+
+- **Verification:** `keytool -list` prints your imported aliases (`egy-sms-cert-1`, `egy-sms-cert-2`, etc.) ending with `trustedCertEntry`.
+    
+
+#### 4. Copy the Updated Truststore Back, Clean `/tmp`, and Create the Secret
+
+Download `/tmp/amtruststore` to `/home/pnguserapp/amtruststore-dr-updated`, delete the temporary files in the pod, and create the `am-egysms-truststore` Secret directly in `pngdr` (without piping to `oc apply`, since the ~328 KB file exceeds Kubernetes' 256 KB annotation limit):
+
+  
+
+Bash
+
+```
+# 1. Copy the compiled truststore back to the DR jump server
+oc cp pngdr/${AM_POD}:/tmp/amtruststore /home/pnguserapp/amtruststore-dr-updated -c openam
+ls -lh /home/pnguserapp/amtruststore-dr-updated
+
+# 2. Clean up /tmp inside the DR AM pod
+oc exec -it ${AM_POD} -c openam -n pngdr -- rm -f /tmp/amtruststore /tmp/sms-cert-*.pem
+
+# 3. Create the OpenShift Secret directly in pngdr
+oc create secret generic am-egysms-truststore \
+  --from-file=amtruststore=/home/pnguserapp/amtruststore-dr-updated \
+  -n pngdr
+
+oc get secret am-egysms-truststore -n pngdr
+```
+
+- **Verification:** `oc get secret` outputs `am-egysms-truststore` with `TYPE: Opaque` and `DATA: 1`.
+    
+
+#### 5. Mount `am-egysms-truststore` in the DR AM Deployment & Validate Syntax
+
+Edit your DR AM Deployment overlay (e.g., `pngdr/kustomize/overlay/pngdr/am/deployment.yaml`) so `volumeMounts` sits under `- name: openam` (above `resources:`) and `volumes` sits at the bottom of `spec.template.spec` (aligned evenly with `containers:` and `initContainers:`):
+
+  
+
+YAML
+
+```
+      containers:
+        - name: openam
+          volumeMounts:
+            - name: egysms-truststore-vol
+              mountPath: /home/forgerock/amtruststore
+              subPath: amtruststore
+              readOnly: true
+          resources:
+            # ... existing DR requests/limits ...
+
+      initContainers:
+        # ... existing DR initContainers ...
+
+      volumes:
+        - name: egysms-truststore-vol
+          secret:
+            secretName: am-egysms-truststore
+```
+
+Validate the edited manifest with a server-side dry-run before applying:
+
+  
+
+Bash
+
+```
+oc apply -k pngdr/kustomize/overlay/pngdr/am --dry-run=server
+```
+
+- **Verification:** Output prints `deployment.apps/am configured (server dry run)` with zero YAML or schema errors.
+    
+
+#### 6. Apply, Restart DR AM, and Verify `/home/forgerock/amtruststore`
+
+Apply the overlay, trigger a rolling restart of `deployment/am` in `pngdr`, and confirm the newly booted pod(s) read the updated truststore at `/home/forgerock/amtruststore`:
+
+Bash
+
+```
+oc apply -k pngdr/kustomize/overlay/pngdr/am
+oc rollout restart deployment/am -n pngdr
+oc rollout status deployment/am -n pngdr
+
+for pod in $(oc get pods -n pngdr -l app=am -o jsonpath='{.items[*].metadata.name}'); do
+  echo "=== Verifying $pod ==="
+  oc exec "$pod" -c openam -n pngdr -- keytool -list \
+    -keystore /home/forgerock/amtruststore \
+    -storepass changeit | grep egy-sms
+done
+```
+
+- **Verification:** Every running AM pod in `pngdr` reaches `1/1 Running` and prints your `egy-sms-cert-*` `trustedCertEntry` records from `/home/forgerock/amtruststore`.
