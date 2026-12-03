@@ -1477,3 +1477,121 @@ done
 ```
 
 - **Verification:** Every running AM pod in `pngdr` reaches `1/1 Running` and prints your `egy-sms-cert-*` `trustedCertEntry` records from `/home/forgerock/amtruststore`.
+  
+  
+  
+  
+  **Your plan is spot-on.** Because `pngprd/kustomize/overlay/pngprd/am/deployment.yaml` is already configured to mount `am-egysms-truststore` onto `/home/forgerock/amtruststore` via `subPath: amtruststore`, you do **not** need to touch the Deployment YAML or re-run `oc apply -k`. You only need to replace the Secret's binary payload and trigger a rolling restart.
+
+  
+
+Before executing on the Production jump server (`prbhvspngprb`), keep two production guardrails in mind:
+
+- **Build from Production's base truststore (never copy DR's binary keystore):** Even though Prod and DR share `pngprddr-root-ca`, each cluster's `amtruststore` contains local cluster CAs. Build the updated 3-certificate truststore from Production's clean `/home/pnguserapp/amtruststore` base file on `prbhvspngprb`.
+    
+- **Use `oc replace` instead of `oc apply`:** Because the compiled JKS binary is ~328 KB (greater than Kubernetes' 256 KB annotation limit), piping to `oc apply` will fail. Updating the Secret via `oc replace` followed by `oc rollout restart` is completely zero-downtime in Production because your Deployment uses `RollingUpdate` with `maxUnavailable: 1` across 2 replicas—OpenShift will cycle one AM pod at a time.
+    
+
+### Step-by-Step Production (`pngprd`) Update
+
+1. **Split All 3 PEM Certificates from `ABCEGSMSGW.pfx` on the Prod Jump Server** On `prbhvspngprb`, go to `/home/pnguserapp/sms-cert-extracted/` (where your unpacked `ABCEGSMSGW.pfx` already sits), export all public certificates using OpenSSL's legacy provider, and split them into 3 individual `.pem` files:
+    
+    Bash
+    
+    ```
+    cd /home/pnguserapp/sms-cert-extracted
+    rm -f abcegsmsgw-leaf.crt abcegsmsgw-ca.crt sms-cert-*.pem
+    
+    # 1. Export all certificates from the unpacked PFX (enter PFX password when prompted)
+    OPENSSL_CONF=/dev/null openssl pkcs12 -legacy -in ABCEGSMSGW.pfx -nokeys -out abcegsmsgw-all.pem
+    
+    # 2. Split into individual PEM files (leaf, root CA, sub CA)
+    awk '/BEGIN CERTIFICATE/,/END CERTIFICATE/{ if(/BEGIN CERTIFICATE/){a++}; out="sms-cert-"a".pem"; print >out }' abcegsmsgw-all.pem
+    
+    # 3. Inspect all 3 extracted certificates
+    for f in sms-cert-*.pem; do
+      echo "=== $f ==="
+      openssl x509 -in "$f" -noout -subject -issuer -dates
+    done
+    ```
+    
+    - **Verification:** Confirm `sms-cert-1.pem` (`CN=abcegsmsgw.ARABBANKING.LOCAL`), `sms-cert-2.pem` (`CN=Egypt Root CA`), and `sms-cert-3.pem` (`CN=Egypt Sub CA1`) all print valid subjects and dates.
+        
+2. **Stage Prod's Clean Base Truststore & All 3 `.pem` Files in `/tmp`** Use `/home/pnguserapp/amtruststore` (the untouched Prod base truststore you pulled before mounting `am-egysms-truststore`) and stage it alongside the 3 `.pem` files inside `/tmp` on one of your running Prod AM pods:
+    
+    Bash
+    
+    ```
+    AM_POD=$(oc get pod -n pngprd -l app=am -o jsonpath='{.items[0].metadata.name}')
+    echo "Staging in Pod: ${AM_POD}"
+    
+    # 1. Stage clean Prod base truststore and all 3 split PEM files in /tmp
+    oc cp /home/pnguserapp/amtruststore pngprd/${AM_POD}:/tmp/amtruststore -c openam
+    for i in 1 2 3; do
+      oc cp /home/pnguserapp/sms-cert-extracted/sms-cert-${i}.pem pngprd/${AM_POD}:/tmp/sms-cert-${i}.pem -c openam
+    done
+    
+    # 2. Confirm all 4 files landed in /tmp inside the container
+    oc exec -it ${AM_POD} -c openam -n pngprd -- sh -c 'ls -lh /tmp/amtruststore /tmp/sms-cert-*.pem'
+    ```
+    
+    - **Verification:** `ls -lh` inside `/tmp` lists `amtruststore` (~326 KB) and `sms-cert-1.pem`, `sms-cert-2.pem`, `sms-cert-3.pem` with non-zero sizes.
+        
+3. **Import All 3 Certificates, Pull the Updated Binary Back, & Clean `/tmp`** Import the leaf, Root CA, and Sub CA into `/tmp/amtruststore`, download the updated binary as `/home/pnguserapp/amtruststore-prd-full`, and remove the temporary files from the pod:
+    
+    Bash
+    
+    ```
+    # 1. Import all 3 certificates into /tmp/amtruststore
+    for i in 1 2 3; do
+      oc exec -it ${AM_POD} -c openam -n pngprd -- keytool -importcert -noprompt -trustcacerts \
+        -alias egy-sms-cert-${i} \
+        -file /tmp/sms-cert-${i}.pem \
+        -keystore /tmp/amtruststore \
+        -storepass changeit \
+        -storetype JKS
+    done
+    
+    # 2. Verify all 3 aliases inside /tmp/amtruststore
+    oc exec -it ${AM_POD} -c openam -n pngprd -- keytool -list \
+      -keystore /tmp/amtruststore \
+      -storepass changeit | grep egy-sms
+    
+    # 3. Copy updated binary back to Prod jump server and clean /tmp
+    oc cp pngprd/${AM_POD}:/tmp/amtruststore /home/pnguserapp/amtruststore-prd-full -c openam
+    oc exec -it ${AM_POD} -c openam -n pngprd -- rm -f /tmp/amtruststore /tmp/sms-cert-1.pem /tmp/sms-cert-2.pem /tmp/sms-cert-3.pem
+    ls -lh /home/pnguserapp/amtruststore-prd-full
+    ```
+    
+    - **Verification:** `keytool -list` prints `egy-sms-cert-1`, `egy-sms-cert-2`, and `egy-sms-cert-3` as `trustedCertEntry`, and `/home/pnguserapp/amtruststore-prd-full` appears at ~328 KB.
+        
+4. **Replace the Existing `am-egysms-truststore` Secret in `pngprd`** Overwrite the existing Secret's data cleanly using `oc replace` (bypassing the 256 KB annotation limit):
+    
+    Bash
+    
+    ```
+    oc create secret generic am-egysms-truststore \
+      --from-file=amtruststore=/home/pnguserapp/amtruststore-prd-full \
+      -n pngprd \
+      --dry-run=client -o yaml | oc replace -f -
+    ```
+    
+    - **Verification:** Outputs `secret/am-egysms-truststore replaced` with zero errors.
+        
+5. **Trigger a Zero-Downtime Rolling Restart & Verify Both Prod Pods** Restart `deployment/am` so both Prod AM replicas pick up the updated Secret one pod at a time, then verify `/home/forgerock/amtruststore` on every replica:
+    
+    Bash
+    
+    ```
+    oc rollout restart deployment/am -n pngprd
+    oc rollout status deployment/am -n pngprd
+    
+    for pod in $(oc get pods -n pngprd -l app=am -o jsonpath='{.items[*].metadata.name}'); do
+      echo "=== Verifying $pod ==="
+      oc exec "$pod" -c openam -n pngprd -- keytool -list \
+        -keystore /home/forgerock/amtruststore \
+        -storepass changeit | grep egy-sms
+    done
+    ```
+    
+    - **Verification:** `oc rollout status` completes with `deployment "am" successfully rolled out`, and both Prod AM pods output all three `egy-sms-cert-*` entries from `/home/forgerock/amtruststore`.
