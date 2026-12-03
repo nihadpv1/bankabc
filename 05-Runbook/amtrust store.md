@@ -1216,3 +1216,77 @@ Run the remaining steps from your Production jump server (`prbhvspngprb`) to exp
     ```
     
     - **Verification:** Every Prod AM replica pod must reach `1/1 Running` and output `egy-sms, <date>, trustedCertEntry`.
+      
+      
+      
+      Your screenshot confirms OpenSSL 3.x on the Production jump server rejected `ABCEGSMSGW.pfx` with `Algorithm (DES-EDE3-CBC : 66) ... unsupported`. Windows Server exports `.pfx` archives using Triple-DES (`DES-EDE3-CBC`) encryption by default, which OpenSSL 3.x disables in its default provider—causing OpenSSL to abort after accepting your password and leave behind `0`-byte `.crt` files.
+
+### Step-by-Step Fix: Extract with `-legacy` and Complete the Import
+
+1. **Extract the Public Certificate(s) Using OpenSSL's Legacy Provider** Run `openssl pkcs12` with `-legacy` inside `/home/pnguserapp/sms-cert-extracted/` (enter the PFX password when prompted) to unlock `DES-EDE3-CBC` and export a clean X.509 certificate:
+    
+    Bash
+    
+    ```
+    cd /home/pnguserapp/sms-cert-extracted
+    
+    # 1. Extract all public certificates using the legacy provider
+    openssl pkcs12 -legacy -in ABCEGSMSGW.pfx -nokeys -out abcegsmsgw-all.pem
+    
+    # (If RHEL system crypto-policy still blocks the cipher, bypass openssl.cnf:)
+    # OPENSSL_CONF=/dev/null openssl pkcs12 -legacy -in ABCEGSMSGW.pfx -nokeys -out abcegsmsgw-all.pem
+    
+    # 2. Extract the clean X.509 leaf certificate
+    openssl x509 -in abcegsmsgw-all.pem -out abcegsmsgw-leaf.crt
+    
+    # 3. Check total certificates in the bundle and inspect the leaf cert
+    grep -c "BEGIN CERTIFICATE" abcegsmsgw-all.pem
+    ls -lh abcegsmsgw-leaf.crt
+    openssl x509 -in abcegsmsgw-leaf.crt -noout -subject -issuer -dates
+    ```
+    
+    - **Verification:** `ls -lh` must show `abcegsmsgw-leaf.crt` larger than `0` bytes (typically 1–3 KB), and `openssl x509` must print `subject=`, `issuer=`, and valid `notBefore`/`notAfter` dates. _(Note the number returned by `grep -c`: if it is `2` or higher, the bundle also includes intermediate/root CA certificates that should be imported alongside the leaf.)_
+        
+2. **Copy the Verified `.crt` into `/tmp` and Import into `/tmp/amtruststore`** Stage the clean Prod truststore and verified `abcegsmsgw-leaf.crt` inside `${AM_POD}:/tmp/`, import the certificate, and verify the alias:
+    
+    Bash
+    
+    ```
+    AM_POD=$(oc get pod -n pngprd -l app=am -o jsonpath='{.items[0].metadata.name}')
+    
+    # 1. Stage base Prod truststore and verified leaf certificate in /tmp
+    oc cp /home/pnguserapp/amtruststore pngprd/${AM_POD}:/tmp/amtruststore -c openam
+    oc cp /home/pnguserapp/sms-cert-extracted/abcegsmsgw-leaf.crt pngprd/${AM_POD}:/tmp/abcegsmsgw-leaf.crt -c openam
+    
+    # 2. Import the certificate into /tmp/amtruststore
+    oc exec -it ${AM_POD} -c openam -n pngprd -- keytool -importcert -noprompt -trustcacerts \
+      -alias egy-sms \
+      -file /tmp/abcegsmsgw-leaf.crt \
+      -keystore /tmp/amtruststore \
+      -storepass changeit \
+      -storetype JKS
+    
+    # 3. Confirm the alias was written inside /tmp/amtruststore
+    oc exec -it ${AM_POD} -c openam -n pngprd -- keytool -list \
+      -keystore /tmp/amtruststore \
+      -storepass changeit | grep egy-sms
+    ```
+    
+    - **Verification:** `keytool -list` must output `egy-sms, <date>, trustedCertEntry`.
+        
+3. **Pull the Updated Truststore Back, Clean Up `/tmp`, and Create the Secret** Copy the compiled binary back to `/home/pnguserapp/`, remove all temporary files from `${AM_POD}`, and create `am-custom-truststore` directly via `oc create secret` (without piping through `oc apply`, which fails on files larger than 256 KB):
+    
+    Bash
+    
+    ```
+    oc cp pngprd/${AM_POD}:/tmp/amtruststore /home/pnguserapp/amtruststore-prd-updated -c openam
+    oc exec -it ${AM_POD} -c openam -n pngprd -- rm -f /tmp/ABCEGSMSGW.pfx /tmp/abcegsmsgw-leaf.crt /tmp/amtruststore
+    
+    oc create secret generic am-custom-truststore \
+      --from-file=amtruststore=/home/pnguserapp/amtruststore-prd-updated \
+      -n pngprd
+    
+    oc get secret am-custom-truststore -n pngprd
+    ```
+    
+    - **Verification:** `oc get secret` must show `am-custom-truststore` with `TYPE: Opaque` and `DATA: 1`, ready to mount into your Prod (and DR) AM Deployment via `subPath: amtruststore`.
